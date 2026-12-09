@@ -1085,6 +1085,15 @@ function renderRueda() {
       <td class="tr">${p.pylMesa?fmtPnl(p.pylMesa,true):'—'}</td>
     </tr>`;
   });
+  if (paresTabla.length) {
+    const totComProd = paresTabla.reduce((s,p)=>s+p.comProductor,0);
+    const totPylMesa = paresTabla.reduce((s,p)=>s+p.pylMesa,0);
+    html += `<tr style="background:#0c1628;border-top:1px solid #378ADD">
+      <td colspan="12" style="padding:10px 8px;font-size:11px;font-weight:600;color:#60a5fa;text-transform:uppercase;letter-spacing:.04em">Total${ruedaSearchTerm?' de la búsqueda':' del período'} · ${paresTabla.length} operaciones</td>
+      <td class="tr" style="padding:10px 8px;font-size:14px;font-weight:700;font-family:monospace;color:#a78bfa">${fmtPnl(totComProd,true,'pnl-pos')}</td>
+      <td class="tr" style="padding:10px 8px;font-size:14px;font-weight:700;font-family:monospace">${fmtPnl(totPylMesa,true)}</td>
+    </tr>`;
+  }
   document.getElementById('rueda-tbody').innerHTML = html||`<tr><td colspan="14" style="text-align:center;padding:24px;color:#2d3748">${ruedaSearchTerm?'Sin resultados para "'+ruedaSearchEl.value.trim()+'"':'Sin operaciones'}</td></tr>`;
 }
 
