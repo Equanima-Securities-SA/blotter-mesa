@@ -1,198 +1,288 @@
-// ─── WEB APP: doGet devuelve todos los datos sin límite de CSV ───────────────
+// ─── WEB APP ─────────────────────────────────────────────────────────────────
+// Sin parámetros : devuelve lo guardado en cache (1-2 segundos).
+// ?refresh=1     : vuelve a leer solo los días recientes y devuelve todo (unos segundos).
+// ?fresh=1       : vuelve a leer TODAS las pestañas (tarda ~1 minuto) y rearma el cache.
 function doGet(e) {
-  const data = getBlotterData();
+  const p = (e && e.parameter) || {};
+  const modo = p.fresh ? 'completo' : (p.refresh ? 'recientes' : 'cache');
+  const data = getBlotterData({ modo: modo });
   return ContentService
     .createTextOutput(JSON.stringify(data))
     .setMimeType(ContentService.MimeType.JSON);
 }
 
-function getBlotterData() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheets = ss.getSheets();
-  const patternGuion = /^\d{1,2}-\d{2}$/;
-  const patternBarra = /^\d{1,2}\/\d{2}$/;
+// ─── CACHE POR DÍA ───────────────────────────────────────────────────────────
+const CACHE_PREFIX = 'bm1_tab_';
+const CACHE_TTL = 21600;        // 6 horas (máximo de CacheService); los triggers lo renuevan
+const CACHE_MAX_VALOR = 90000;  // CacheService admite 100 KB por valor
+const DIAS_RECIENTES = 3;       // se vuelven a leer los últimos 3 días y los futuros
+
+function esHojaDia(name) {
+  return /^\d{1,2}-\d{2}$/.test(name) || /^\d{1,2}\/\d{2}$/.test(name);
+}
+
+function infoHoja(name) {
+  const m = name.match(/^(\d{1,2})[-\/](\d{2})$/);
+  if (!m) return null;
   const now = new Date();
-  const currentYear = now.getFullYear();
-  const currentMonth = now.getMonth() + 1;
-  const HB_DESDE = new Date(2026, 3, 17);
+  const dia = parseInt(m[1]);
+  const mes = parseInt(m[2]);
+  const year = mes > now.getMonth() + 1 ? now.getFullYear() - 1 : now.getFullYear();
+  return { dia: dia, mes: mes, year: year, fecha: pad2(dia) + '/' + pad2(mes) + '/' + year, fechaDate: new Date(year, mes - 1, dia) };
+}
+
+function cacheLeer(claves) {
+  const cache = CacheService.getScriptCache();
+  const out = {};
+  for (let i = 0; i < claves.length; i += 50) {
+    const lote = cache.getAll(claves.slice(i, i + 50));
+    Object.keys(lote).forEach(k => { out[k] = lote[k]; });
+  }
+  return out;
+}
+
+function cacheGuardar(valores) {
+  const cache = CacheService.getScriptCache();
+  const claves = Object.keys(valores).filter(k => valores[k].length <= CACHE_MAX_VALOR);
+  for (let i = 0; i < claves.length; i += 50) {
+    const lote = {};
+    claves.slice(i, i + 50).forEach(k => { lote[k] = valores[k]; });
+    try { cache.putAll(lote, CACHE_TTL); } catch (err) { /* si falla, ese día se vuelve a leer en la próxima */ }
+  }
+}
+
+// modo 'cache'     : usa lo guardado y lee solo las pestañas que faltan
+// modo 'recientes' : usa lo guardado salvo los días recientes, que se vuelven a leer
+// modo 'completo'  : lee todo de nuevo
+function getBlotterData(opts) {
+  const modo = (opts && opts.modo) || 'completo';
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const hojas = ss.getSheets().filter(sh => esHojaDia(sh.getName()));
+  const guardado = modo === 'completo' ? {} : cacheLeer(hojas.map(sh => CACHE_PREFIX + sh.getName()));
+  const hoy = new Date(); hoy.setHours(0, 0, 0, 0);
+  const limite = hoy.getTime() - DIAS_RECIENTES * 86400000;
 
   const result = [];
-
-  sheets.forEach(sheet => {
+  const aGuardar = {};
+  hojas.forEach(sheet => {
     const name = sheet.getName();
-    const isGuion = patternGuion.test(name);
-    const isBarra = patternBarra.test(name);
-    if (!isGuion && !isBarra) return;
-
-    const sep = isGuion ? '-' : '/';
-    const parts = name.split(sep);
-    const dia = parseInt(parts[0]);
-    const mes = parseInt(parts[1]);
-    const year = mes > currentMonth ? currentYear - 1 : currentYear;
-    const fecha = pad2(dia) + '/' + pad2(mes) + '/' + year;
-    const fechaDate = new Date(year, mes - 1, dia);
-
-    const data = sheet.getDataRange().getValues();
-    if (data.length < 5) return;
-
-    // Leer comisión total bruta (col O fila 3)
-    let comisionTotalBruta = 0;
-    if (data.length >= 3) {
-      for (let c = 0; c < data[2].length - 1; c++) {
-        const label = normalizar(String(data[2][c]));
-        if (label.includes('comision') || label.includes('comisión')) {
-          const raw = data[2][c + 1];
-          const val = parseFloat(String(raw).replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0;
-          if (val > 0) { comisionTotalBruta = val; break; }
-        }
-      }
-      if (comisionTotalBruta === 0 && data[2].length >= 15) {
-        const raw = data[2][14];
-        comisionTotalBruta = parseFloat(String(raw).replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0;
-      }
+    const clave = CACHE_PREFIX + name;
+    const info = infoHoja(name);
+    const reciente = info.fechaDate.getTime() >= limite;
+    let crudo = guardado[clave];
+    const usarGuardado = crudo !== undefined && crudo !== null && modo !== 'completo' && !(modo === 'recientes' && reciente);
+    let item;
+    if (usarGuardado) {
+      item = JSON.parse(crudo);
+    } else {
+      item = parsearHoja(sheet);
+      crudo = JSON.stringify(item);
+      aGuardar[clave] = crudo;
     }
-
-    // Buscar header
-    let headerRow = -1;
-    for (let i = 0; i < data.length; i++) {
-      const row = data[i].map(h => normalizar(String(h)));
-      if (row.includes('especie') && row.includes('vn') && row.includes('monto')) {
-        headerRow = i; break;
-      }
-    }
-    if (headerRow === -1) return;
-
-    const headers = data[headerRow].map(h => normalizar(String(h)));
-    const idx = {
-      mercado:   headers.indexOf('mercado'),
-      op:        headers.indexOf('operacion'),
-      especie:   headers.indexOf('especie'),
-      moneda:    headers.indexOf('moneda'),
-      precio:    headers.indexOf('precio'),
-      vn:        headers.indexOf('vn'),
-      monto:     headers.indexOf('monto'),
-      comitente: headers.indexOf('comitente'),
-      cliente:   headers.indexOf('cliente'),
-      productor: headers.indexOf('productor'),
-      plazo:     headers.indexOf('plazo'),
-      pyl:       headers.findIndex(h => h.includes('pyl')),
-    };
-    const idxComProductor = headers.findIndex(h =>
-      h.includes('productor $') || h.includes('productor$') ||
-      (h.includes('productor') && h !== headers[idx.productor])
-    );
-
-    // Total día
-    let totalDia = 0;
-    for (let c = 0; c < data[0].length - 1; c++) {
-      if (normalizar(String(data[0][c])) === 'total') {
-        const val = parseFloat(String(data[0][c + 1]).replace(',', '.'));
-        if (!isNaN(val)) { totalDia = val; break; }
-      }
-    }
-
-    // Leer HOMEBROKER
-    const hbRows = [];
-    if (fechaDate >= HB_DESDE) {
-      let enHB = false;
-      const OTRAS_SECCIONES = ['pase', 'contado inmediato', 't+1', 'contado inmed'];
-      for (let i = 0; i < data.length; i++) {
-        const row = data[i];
-        const celdas = row.filter(c => c !== '').length;
-        const rowJoined = normalizar(row.join(''));
-        if (rowJoined.includes('homebroker') && celdas <= 3) {
-          enHB = true; continue;
-        }
-        if (enHB) {
-          const esOtraSeccion = OTRAS_SECCIONES.some(s => rowJoined.includes(s)) && celdas <= 3;
-          if (esOtraSeccion) { enHB = false; continue; }
-        }
-        if (!enHB) continue;
-        const productor = String(row[12] || '').trim();
-        const comTotal = parseFloat(String(row[14] || '0').replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0;
-        const pylMesa  = parseFloat(String(row[15] || '0').replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0;
-        const comProd  = parseFloat(String(row[16] || '0').replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0;
-        if (!comTotal && !pylMesa && !comProd) continue;
-        hbRows.push([productor, comTotal, pylMesa, comProd]);
-      }
-    }
-
-    // Posición de la cartera propia del día
-    const posicion = leerPosicion(data);
-
-    // Leer operaciones
-    const SECCIONES = ['pase', 'contado inmediato', 't+1'];
-    let seccionActual = 'pase';
-    const rows = [];
-    const finOps = posicion.inicio >= 0 ? posicion.inicio : data.length;
-
-    for (let i = headerRow + 1; i < finOps; i++) {
-      const row = data[i];
-      for (const sec of SECCIONES) {
-        if (normalizar(row.join('')).includes(sec) && row.filter(c => c !== '').length <= 3) {
-          seccionActual = sec; break;
-        }
-      }
-      const op = String(row[idx.op] || '').trim().toUpperCase();
-      if (!op) continue;
-      const especie = String(row[idx.especie] || '').trim();
-      if (!especie) continue;
-      const vnRaw = row[idx.vn];
-      const montoRaw = row[idx.monto];
-      const vn = parseFloat(String(vnRaw).replace(',', '.')) || 0;
-      const monto = parseFloat(String(montoRaw).replace(',', '.')) || 0;
-      if (vn === 0 && monto === 0) continue;
-      if (String(vnRaw).includes('DIV') || String(montoRaw).includes('DIV')) continue;
-      const precioRaw = row[idx.precio];
-      const precio = typeof precioRaw === 'number'
-        ? Math.round(precioRaw * 10000) / 10000
-        : parseFloat(String(precioRaw || '0').replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0;
-      const pylMesa = idx.pyl >= 0
-        ? (parseFloat(String(row[idx.pyl] || '0').replace(',', '.')) || 0) : 0;
-      const comProductor = idxComProductor >= 0
-        ? (parseFloat(String(row[idxComProductor] || '0').replace(',', '.')) || 0) : 0;
-
-      rows.push([
-        seccionActual,
-        String(row[idx.mercado] || '').trim().toUpperCase(),
-        String(row[idx.plazo] || '').trim() || (seccionActual === 't+1' ? '1' : '0'),
-        op,
-        especie.toUpperCase(),
-        String(row[idx.moneda] || '').trim(),
-        precio, vn, monto,
-        String(row[idx.comitente] || '').trim(),
-        String(row[idx.cliente] || '').trim(),
-        idx.productor >= 0 ? String(row[idx.productor] || '').trim() : '',
-        pylMesa, comProductor
-      ]);
-    }
-
-    if (rows.length > 0 || hbRows.length > 0 || posicion.items.length > 0) {
-      result.push({
-        fecha,
-        ops: rows,
-        totalDia,
-        hb: hbRows,
-        comisionTotalBruta,
-        posicion: { mep: posicion.mep, canje: posicion.canje, items: posicion.items }
-      });
-    }
+    if (modo !== 'cache' && !aGuardar[clave]) aGuardar[clave] = crudo; // renueva la vigencia
+    if (item) result.push(item);
   });
+  cacheGuardar(aGuardar);
 
-  // Ordenar por fecha ascendente
   result.sort((a, b) => {
     const [da, ma, ya] = a.fecha.split('/').map(Number);
     const [db, mb, yb] = b.fecha.split('/').map(Number);
-    return new Date(ya, ma-1, da) - new Date(yb, mb-1, db);
+    return new Date(ya, ma - 1, da) - new Date(yb, mb - 1, db);
   });
-
   return result;
 }
 
-// Mantener getBlotterJSON para compatibilidad (escribe en _blotter_json)
+// Lee UNA pestaña de día y devuelve {fecha, ops, totalDia, hb, comisionTotalBruta, posicion} o null si no tiene datos
+function parsearHoja(sheet) {
+  const info = infoHoja(sheet.getName());
+  if (!info) return null;
+  const fecha = info.fecha;
+  const fechaDate = info.fechaDate;
+  const HB_DESDE = new Date(2026, 3, 17);
+
+  const data = sheet.getDataRange().getValues();
+  if (data.length < 5) return null;
+
+  // Leer comisión total bruta (col O fila 3)
+  let comisionTotalBruta = 0;
+  if (data.length >= 3) {
+    for (let c = 0; c < data[2].length - 1; c++) {
+      const label = normalizar(String(data[2][c]));
+      if (label.includes('comision') || label.includes('comisión')) {
+        const raw = data[2][c + 1];
+        const val = parseFloat(String(raw).replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0;
+        if (val > 0) { comisionTotalBruta = val; break; }
+      }
+    }
+    if (comisionTotalBruta === 0 && data[2].length >= 15) {
+      const raw = data[2][14];
+      comisionTotalBruta = parseFloat(String(raw).replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0;
+    }
+  }
+
+  // Buscar header
+  let headerRow = -1;
+  for (let i = 0; i < data.length; i++) {
+    const row = data[i].map(h => normalizar(String(h)));
+    if (row.includes('especie') && row.includes('vn') && row.includes('monto')) {
+      headerRow = i; break;
+    }
+  }
+  if (headerRow === -1) return null;
+
+  const headers = data[headerRow].map(h => normalizar(String(h)));
+  const idx = {
+    mercado:   headers.indexOf('mercado'),
+    op:        headers.indexOf('operacion'),
+    especie:   headers.indexOf('especie'),
+    moneda:    headers.indexOf('moneda'),
+    precio:    headers.indexOf('precio'),
+    vn:        headers.indexOf('vn'),
+    monto:     headers.indexOf('monto'),
+    comitente: headers.indexOf('comitente'),
+    cliente:   headers.indexOf('cliente'),
+    productor: headers.indexOf('productor'),
+    plazo:     headers.indexOf('plazo'),
+    pyl:       headers.findIndex(h => h.includes('pyl')),
+  };
+  const idxComProductor = headers.findIndex(h =>
+    h.includes('productor $') || h.includes('productor$') ||
+    (h.includes('productor') && h !== headers[idx.productor])
+  );
+
+  // Total día
+  let totalDia = 0;
+  for (let c = 0; c < data[0].length - 1; c++) {
+    if (normalizar(String(data[0][c])) === 'total') {
+      const val = parseFloat(String(data[0][c + 1]).replace(',', '.'));
+      if (!isNaN(val)) { totalDia = val; break; }
+    }
+  }
+
+  // Leer HOMEBROKER
+  const hbRows = [];
+  if (fechaDate >= HB_DESDE) {
+    let enHB = false;
+    const OTRAS_SECCIONES = ['pase', 'contado inmediato', 't+1', 'contado inmed'];
+    for (let i = 0; i < data.length; i++) {
+      const row = data[i];
+      const celdas = row.filter(c => c !== '').length;
+      const rowJoined = normalizar(row.join(''));
+      if (rowJoined.includes('homebroker') && celdas <= 3) {
+        enHB = true; continue;
+      }
+      if (enHB) {
+        const esOtraSeccion = OTRAS_SECCIONES.some(s => rowJoined.includes(s)) && celdas <= 3;
+        if (esOtraSeccion) { enHB = false; continue; }
+      }
+      if (!enHB) continue;
+      const productor = String(row[12] || '').trim();
+      const comTotal = parseFloat(String(row[14] || '0').replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0;
+      const pylMesa  = parseFloat(String(row[15] || '0').replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0;
+      const comProd  = parseFloat(String(row[16] || '0').replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0;
+      if (!comTotal && !pylMesa && !comProd) continue;
+      hbRows.push([productor, comTotal, pylMesa, comProd]);
+    }
+  }
+
+  // Posición de la cartera propia del día
+  const posicion = leerPosicion(data);
+
+  // Leer operaciones
+  const SECCIONES = ['pase', 'contado inmediato', 't+1'];
+  let seccionActual = 'pase';
+  const rows = [];
+  const finOps = posicion.inicio >= 0 ? posicion.inicio : data.length;
+
+  for (let i = headerRow + 1; i < finOps; i++) {
+    const row = data[i];
+    for (const sec of SECCIONES) {
+      if (normalizar(row.join('')).includes(sec) && row.filter(c => c !== '').length <= 3) {
+        seccionActual = sec; break;
+      }
+    }
+    const op = String(row[idx.op] || '').trim().toUpperCase();
+    if (!op) continue;
+    const especie = String(row[idx.especie] || '').trim();
+    if (!especie) continue;
+    const vnRaw = row[idx.vn];
+    const montoRaw = row[idx.monto];
+    const vn = parseFloat(String(vnRaw).replace(',', '.')) || 0;
+    const monto = parseFloat(String(montoRaw).replace(',', '.')) || 0;
+    if (vn === 0 && monto === 0) continue;
+    if (String(vnRaw).includes('DIV') || String(montoRaw).includes('DIV')) continue;
+    const precioRaw = row[idx.precio];
+    const precio = typeof precioRaw === 'number'
+      ? Math.round(precioRaw * 10000) / 10000
+      : parseFloat(String(precioRaw || '0').replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0;
+    const pylMesa = idx.pyl >= 0
+      ? (parseFloat(String(row[idx.pyl] || '0').replace(',', '.')) || 0) : 0;
+    const comProductor = idxComProductor >= 0
+      ? (parseFloat(String(row[idxComProductor] || '0').replace(',', '.')) || 0) : 0;
+
+    rows.push([
+      seccionActual,
+      String(row[idx.mercado] || '').trim().toUpperCase(),
+      String(row[idx.plazo] || '').trim() || (seccionActual === 't+1' ? '1' : '0'),
+      op,
+      especie.toUpperCase(),
+      String(row[idx.moneda] || '').trim(),
+      precio, vn, monto,
+      String(row[idx.comitente] || '').trim(),
+      String(row[idx.cliente] || '').trim(),
+      idx.productor >= 0 ? String(row[idx.productor] || '').trim() : '',
+      pylMesa, comProductor
+    ]);
+  }
+
+  if (rows.length > 0 || hbRows.length > 0 || posicion.items.length > 0) {
+    return {
+      fecha: fecha,
+      ops: rows,
+      totalDia: totalDia,
+      hb: hbRows,
+      comisionTotalBruta: comisionTotalBruta,
+      posicion: { mep: posicion.mep, canje: posicion.canje, items: posicion.items }
+    };
+  }
+  return null;
+}
+
+// ─── DISPARADORES ────────────────────────────────────────────────────────────
+// Se ejecuta sola cada 5 minutos: relee los días recientes y renueva el cache.
+function actualizarCache() { getBlotterData({ modo: 'recientes' }); }
+
+// Se ejecuta sola una vez al día: relee todas las pestañas.
+function reconstruirCacheCompleto() { getBlotterData({ modo: 'completo' }); }
+
+// EJECUTAR UNA SOLA VEZ A MANO (menú Ejecutar → instalarTriggers): crea los disparadores y llena el cache.
+function instalarTriggers() {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    const f = t.getHandlerFunction();
+    if (f === 'actualizarCache' || f === 'reconstruirCacheCompleto') ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger('actualizarCache').timeBased().everyMinutes(5).create();
+  ScriptApp.newTrigger('reconstruirCacheCompleto').timeBased().everyDays(1).atHour(4).create();
+  reconstruirCacheCompleto();
+}
+
+// Al editar una pestaña de día se actualiza solo esa pestaña en el cache.
+function onEdit(e) {
+  try {
+    const sheet = e.range.getSheet();
+    const name = sheet.getName();
+    if (!esHojaDia(name)) return;
+    const clave = CACHE_PREFIX + name;
+    const valores = {};
+    valores[clave] = JSON.stringify(parsearHoja(sheet));
+    cacheGuardar(valores);
+  } catch (err) { /* el trigger de 5 minutos lo corrige */ }
+}
+
+// Mantener getBlotterJSON para compatibilidad (escribe en _blotter_json). Ya no se llama en cada edición.
 function getBlotterJSON() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const data = getBlotterData();
+  const data = getBlotterData({ modo: 'completo' });
 
   let outputSheet = ss.getSheetByName('_blotter_json');
   if (!outputSheet) outputSheet = ss.insertSheet('_blotter_json');
@@ -287,11 +377,4 @@ function pad2(n) { return String(n).padStart(2, '0'); }
 function normalizar(s) {
   return s.trim().toLowerCase()
     .normalize('NFD').replace(/[̀-ͯ]/g, '');
-}
-
-function onEdit(e) {
-  const sheetName = e.source.getActiveSheet().getName();
-  if (/^\d{1,2}[-\/]\d{2}$/.test(sheetName)) {
-    getBlotterJSON();
-  }
 }

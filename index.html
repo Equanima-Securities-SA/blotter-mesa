@@ -467,10 +467,9 @@ function rowToObj(r, fecha) {
 }
 
 // ─── CARGA DATOS BLOTTER VÍA WEB APP ─────────────────────────────────────────
-async function loadBlotter() {
-  const r = await fetch(WEBAPP_URL, {mode:'cors', cache:'no-store'});
-  if (!r.ok) throw new Error('WebApp HTTP ' + r.status);
-  const data = await r.json();
+const LS_BLOTTER = 'mesa-blotter-v1';
+let blotterTxt = '', blotterMs = 0, rangoManual = false;
+function aplicarBlotter(data) {
   allOps = {}; allTotals = {}; allHB = {}; allBrutos = {}; allPosi = {};
   data.forEach(d => {
     const fecha = d.fecha;
@@ -480,6 +479,38 @@ async function loadBlotter() {
     if (d.comisionTotalBruta) allBrutos[fecha] = d.comisionTotalBruta;
     if (d.posicion && d.posicion.items && d.posicion.items.length) allPosi[fecha] = d.posicion;
   });
+}
+function guardarBlotterLocal(txt) { try { localStorage.setItem(LS_BLOTTER, txt); } catch(e) {} }
+function pintarDesdeLocal() {
+  try {
+    const txt = localStorage.getItem(LS_BLOTTER);
+    if (!txt) return false;
+    aplicarBlotter(JSON.parse(txt));
+    blotterTxt = txt;
+    return Object.keys(allOps).length > 0;
+  } catch(e) { return false; }
+}
+async function loadBlotter() {
+  const t0 = Date.now();
+  const r = await fetch(WEBAPP_URL, {mode:'cors', cache:'no-store'});
+  if (!r.ok) throw new Error('WebApp HTTP ' + r.status);
+  const txt = await r.text();
+  blotterMs = Date.now() - t0;
+  aplicarBlotter(JSON.parse(txt));
+  blotterTxt = txt;
+  guardarBlotterLocal(txt);
+}
+async function refrescarBlotterReciente() {
+  try {
+    const r = await fetch(WEBAPP_URL + '?refresh=1', {mode:'cors', cache:'no-store'});
+    if (!r.ok) return false;
+    const txt = await r.text();
+    if (!txt || txt === blotterTxt) return false;
+    aplicarBlotter(JSON.parse(txt));
+    blotterTxt = txt;
+    guardarBlotterLocal(txt);
+    return true;
+  } catch(e) { return false; }
 }
 
 // ─── SUELDOS ─────────────────────────────────────────────────────────────────
@@ -806,16 +837,30 @@ function getFacturacionInRange() {
 }
 
 // ─── LOAD DATA ────────────────────────────────────────────────────────────────
+function aplicarRangoPorDefecto() {
+  if (rangoManual) return;
+  const todayS = todayStr();
+  const dates = Object.keys(allOps).sort((a,b) => strToTs(a)-strToTs(b));
+  clearPresets();
+  if (allOps[todayS]) { rangeStart = todayS; rangeEnd = todayS; document.getElementById('pre-hoy').classList.add('sel'); }
+  else if (dates.length) { rangeStart = dates[dates.length-1]; rangeEnd = rangeStart; }
+}
 async function loadData() {
   setSyncState('loading', 'Actualizando...');
+  if (!Object.keys(allOps).length && pintarDesdeLocal()) {
+    aplicarRangoPorDefecto(); updateDisplay(); renderAll();
+    setSyncState('loading', 'Datos guardados · actualizando...');
+  }
   try {
     await Promise.all([loadBlotter(), loadSueldos(), loadGastos(), loadCaucionCap(), loadPosi(), loadFacturacion()]);
     setSyncState('ok', 'Actualizado · ' + new Date().toLocaleTimeString('es-AR'));
-    const todayS = todayStr();
-    const dates = Object.keys(allOps).sort((a,b) => strToTs(a)-strToTs(b));
-    if (allOps[todayS]) { rangeStart = todayS; rangeEnd = todayS; document.getElementById('pre-hoy').classList.add('sel'); }
-    else if (dates.length) { rangeStart = dates[dates.length-1]; rangeEnd = rangeStart; }
-    updateDisplay(); renderAll();
+    aplicarRangoPorDefecto(); updateDisplay(); renderAll();
+    if (blotterMs < 25000) {
+      setSyncState('loading', 'Actualizando últimos días...');
+      const cambio = await refrescarBlotterReciente();
+      if (cambio) { aplicarRangoPorDefecto(); updateDisplay(); renderAll(); }
+      setSyncState('ok', 'Actualizado · ' + new Date().toLocaleTimeString('es-AR'));
+    }
   } catch(e) { setSyncState('error', 'Error: ' + e.message); }
 }
 function setSyncState(s, msg) {
@@ -861,6 +906,7 @@ function renderCal() {
   document.getElementById('cal-hint').textContent = pickStep===0 ? 'Elegí la fecha inicio' : 'Ahora elegí la fecha fin';
 }
 function onPickDay(ds) {
+  rangoManual = true;
   if (pickStep===0) { rangeStart=ds; rangeEnd=null; pickStep=1; }
   else {
     rangeEnd=ds; pickStep=0;
@@ -883,6 +929,7 @@ function updateDisplay() {
 function clearPresets() { document.querySelectorAll('.drp-preset').forEach(p => p.classList.remove('sel')); }
 function setPreset(p) {
   const now = new Date(); const todayS = todayStr();
+  rangoManual = true;
   clearPresets(); document.getElementById('pre-'+p).classList.add('sel');
   if (p==='hoy') { rangeStart=todayS; rangeEnd=todayS; }
   else if (p==='ayer') { const y=new Date(now); y.setDate(y.getDate()-1); rangeStart=tsToStr(y.getTime()); rangeEnd=rangeStart; }
@@ -1131,7 +1178,7 @@ function renderMes() {
     document.getElementById('mes-worst-sub').textContent = worstDay.slice(0,5);
   } else { ['mes-pnl','mes-best','mes-worst'].forEach(id=>{document.getElementById(id).textContent='—';}); }
 }
-function selectFromMes(d) { rangeStart=d; rangeEnd=d; clearPresets(); updateDisplay(); renderAll(); showTab('rueda'); }
+function selectFromMes(d) { rangoManual=true; rangeStart=d; rangeEnd=d; clearPresets(); updateDisplay(); renderAll(); showTab('rueda'); }
 function prevMonth() { mesCalM--; if(mesCalM<0){mesCalM=11;mesCalY--;} renderMes(); }
 function nextMonth() { mesCalM++; if(mesCalM>11){mesCalM=0;mesCalY++;} renderMes(); }
 
