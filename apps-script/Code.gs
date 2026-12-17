@@ -378,3 +378,28 @@ function normalizar(s) {
   return s.trim().toLowerCase()
     .normalize('NFD').replace(/[̀-ͯ]/g, '');
 }
+
+// ─── COPIA SEMANAL DE LA PLANILLA ────────────────────────────────────────────
+// Cada lunes guarda una copia completa de esta planilla en la carpeta "Backups Blotter" de tu Drive.
+// No borra nada: las copias se acumulan (podés borrar las viejas a mano cuando quieras).
+const CARPETA_BACKUPS = 'Backups Blotter';
+
+function copiaSemanal() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const archivo = DriveApp.getFileById(ss.getId());
+  const carpetas = DriveApp.getFoldersByName(CARPETA_BACKUPS);
+  const carpeta = carpetas.hasNext() ? carpetas.next() : DriveApp.createFolder(CARPETA_BACKUPS);
+  const hoy = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  const nombre = ss.getName() + ' - copia ' + hoy;
+  if (carpeta.getFilesByName(nombre).hasNext()) return; // ya existe la de hoy
+  archivo.makeCopy(nombre, carpeta);
+}
+
+// EJECUTAR UNA SOLA VEZ A MANO (menú Ejecutar → instalarCopiaSemanal): programa los lunes ~7 am y hace una copia ahora.
+function instalarCopiaSemanal() {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === 'copiaSemanal') ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger('copiaSemanal').timeBased().onWeekDay(ScriptApp.WeekDay.MONDAY).atHour(7).create();
+  copiaSemanal();
+}
