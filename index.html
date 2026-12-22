@@ -521,6 +521,14 @@ async function loadSueldos() {
     parseSueldos(await r.text());
   } catch(e) { console.warn('Sueldos:', e); }
 }
+// Nombre en la hoja de sueldos -> nombre con el que figura en las operaciones
+const ALIAS_SUELDOS = { 'lucas gonzalez ortner': 'lucas gonzalez' };
+// Productores que pasaron de externos a empleados: antes de esa fecha cobran col Q, desde esa fecha fijo + variable
+const EMPLEADO_DESDE = { 'lucas gonzalez': '01/12/2026' };
+function esPrevioAEmpleo(nombre, fecha) {
+  const desde = EMPLEADO_DESDE[String(nombre).trim().toLowerCase()];
+  return !!desde && strToTs(fecha) < strToTs(desde);
+}
 function parseSueldos(text) {
   sueldosFijos = {};
   const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
@@ -534,7 +542,7 @@ function parseSueldos(text) {
     let pct = 0;
     if (pctRaw.includes('%')) { pct = parseFloat(pctRaw.replace('%','').trim()) / 100; }
     else { pct = parseFloat(pctRaw)||0; if (pct > 1) pct = pct / 100; }
-    const key = nombre.toLowerCase();
+    const key = ALIAS_SUELDOS[nombre.toLowerCase()] || nombre.toLowerCase();
     sueldosFijos[key] = {nombre, porcentaje:pct};
     for (let j = 2; j < headers.length; j++) {
       const mes = (headers[j]||'').trim().toLowerCase();
@@ -1041,6 +1049,7 @@ function calcComProductores(pares, hb) {
     if (!porProd[key].porMes[mes]) porProd[key].porMes[mes] = {comTotal:0,comProd:0};
     porProd[key].porMes[mes].comTotal += p.pylMesa+p.comProductor;
     porProd[key].porMes[mes].comProd += p.comProductor;
+    porProd[key].porMes[mes].externo = esPrevioAEmpleo(key, p.fecha);
   });
   hb.forEach(r => {
     let key = Object.keys(porProd).find(k=>k.toLowerCase()===r.productor.toLowerCase())||r.productor;
@@ -1049,6 +1058,7 @@ function calcComProductores(pares, hb) {
     if (!porProd[key].porMes[mes]) porProd[key].porMes[mes] = {comTotal:0,comProd:0};
     porProd[key].porMes[mes].comTotal += r.comTotal;
     porProd[key].porMes[mes].comProd += r.comProd;
+    porProd[key].porMes[mes].externo = esPrevioAEmpleo(key, r.fecha);
   });
   let total = 0;
   Object.entries(porProd).forEach(([nombre, data]) => {
@@ -1058,6 +1068,7 @@ function calcComProductores(pares, hb) {
     else {
       const {porcentaje} = dp;
       Object.entries(data.porMes).forEach(([mes, m]) => {
+        if (m.externo) { total += m.comProd; return; }
         const ds = sueldosFijos[nombre.toLowerCase()];
         const sueldoMes = ds ? (ds[mes.toLowerCase()]||0) : 0;
         total += Math.max(0, (m.comTotal-sueldoMes)*porcentaje);
@@ -1187,8 +1198,9 @@ function buildBreakdownEmpleado(p, comTotal, datosProd, mesesInvolucrados, fciAr
   fciArs = fciArs||0;
   const {porcentaje} = datosProd;
   const pctLabel = fmtPct(porcentaje);
-  let totalFijo=0, totalVariable=0, hayAlgunSueldo=false;
+  let totalFijo=0, totalVariable=0, hayAlgunSueldo=false, totalExterno=0;
   mesesInvolucrados.forEach(mesNombre => {
+    if (p.porMes[mesNombre].externo) { totalExterno += p.porMes[mesNombre].comProd; return; }
     const ds = sueldosFijos[p.nombre.toLowerCase()];
     const sueldoMes = ds ? (ds[mesNombre.toLowerCase()]||0) : 0;
     if (sueldoMes > 0) {
@@ -1199,16 +1211,17 @@ function buildBreakdownEmpleado(p, comTotal, datosProd, mesesInvolucrados, fciAr
     }
   });
   const comTotalConFCI = comTotal+fciArs;
-  const totalCobra = totalFijo+totalVariable+fciArs;
-  const totalMesa = comTotalConFCI-totalVariable-fciArs;
-  return `<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:6px">
+  const totalCobra = totalFijo+totalVariable+totalExterno+fciArs;
+  const totalMesa = comTotalConFCI-totalVariable-totalExterno-fciArs;
+  const notaExterno = totalExterno ? `<div style="font-size:11px;color:#fbbf24;margin-bottom:8px">Empleado desde el ${EMPLEADO_DESDE[p.nombre.trim().toLowerCase()]}. Los meses anteriores del período cuentan como externo: cobró $${Math.round(totalExterno).toLocaleString('es-AR')} (col Q), incluidos en "Total cobra" y restados de "Total mesa".</div>` : '';
+  return notaExterno + `<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:6px">
     <div class="prod-breakdown-item"><div class="tt">Comisión de mesa+HB del período (col O) más la comisión FCI en pesos, si el productor tiene fondos asignados. No incluye FCI en USD.</div><div class="prod-breakdown-label">Total generado (O)</div><div class="prod-breakdown-value" style="color:#60a5fa">+$${Math.round(comTotalConFCI).toLocaleString('es-AR')}</div><div class="prod-breakdown-sub">col O = col P + col Q${fciArs?' + FCI':''}</div></div>
     <div class="prod-breakdown-item"><div class="tt">Sueldo fijo mensual según recibo de sueldo, sumado por cada mes del período que tiene datos cargados.</div><div class="prod-breakdown-label">Sueldo fijo</div><div class="prod-breakdown-value" style="color:#e2e8f0">${hayAlgunSueldo?'+$'+Math.round(totalFijo).toLocaleString('es-AR'):'sin datos'}</div><div class="prod-breakdown-sub">por recibo · fijo mensual</div></div>
     <div class="prod-breakdown-item tt-right"><div class="tt">Se calcula mes a mes: MAX(0, (comisión del mes − sueldo fijo del mes) × ${pctLabel}), y se suman los meses del período.</div><div class="prod-breakdown-label">Variable (${pctLabel})</div><div class="prod-breakdown-value" style="color:#60a5fa">${hayAlgunSueldo?(totalVariable>0?'+$'+Math.round(totalVariable).toLocaleString('es-AR'):'$0'):'sin datos'}</div><div class="prod-breakdown-sub">MAX(0, (O − fijo) × ${pctLabel})</div></div>
   </div>
   <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px">
-    <div class="prod-breakdown-item"><div class="tt">Lo que efectivamente cobra el productor: sueldo fijo + variable, más el 100% de la comisión FCI en pesos (ese dinero no se reparte con la mesa).</div><div class="prod-breakdown-label">Total cobra el productor</div><div class="prod-breakdown-value" style="color:#fbbf24">${hayAlgunSueldo||fciArs?'+$'+Math.round(totalCobra).toLocaleString('es-AR'):'sin datos'}</div><div class="prod-breakdown-sub">fijo + variable${fciArs?' + 100% FCI':''}</div></div>
-    <div class="prod-breakdown-item tt-right"><div class="tt">Total generado (O) menos la variable que cobra el productor${fciArs?' menos el 100% del FCI (que tampoco queda en la mesa)':''}. El sueldo fijo NO se resta acá — es un costo fijo que ya se contabiliza aparte, en Gastos.</div><div class="prod-breakdown-label">Total mesa</div><div class="prod-breakdown-value" style="color:#4ade80">${hayAlgunSueldo||fciArs?'+$'+Math.round(totalMesa).toLocaleString('es-AR'):'col O'}</div><div class="prod-breakdown-sub">col O − variable${fciArs?' − FCI':''}</div></div>
+    <div class="prod-breakdown-item"><div class="tt">Lo que efectivamente cobra el productor: sueldo fijo + variable, más el 100% de la comisión FCI en pesos (ese dinero no se reparte con la mesa).</div><div class="prod-breakdown-label">Total cobra el productor</div><div class="prod-breakdown-value" style="color:#fbbf24">${hayAlgunSueldo||fciArs||totalExterno?'+$'+Math.round(totalCobra).toLocaleString('es-AR'):'sin datos'}</div><div class="prod-breakdown-sub">fijo + variable${fciArs?' + 100% FCI':''}</div></div>
+    <div class="prod-breakdown-item tt-right"><div class="tt">Total generado (O) menos la variable que cobra el productor${fciArs?' menos el 100% del FCI (que tampoco queda en la mesa)':''}. El sueldo fijo NO se resta acá — es un costo fijo que ya se contabiliza aparte, en Gastos.</div><div class="prod-breakdown-label">Total mesa</div><div class="prod-breakdown-value" style="color:#4ade80">${hayAlgunSueldo||fciArs||totalExterno?'+$'+Math.round(totalMesa).toLocaleString('es-AR'):'col O'}</div><div class="prod-breakdown-sub">col O − variable${fciArs?' − FCI':''}</div></div>
   </div>`;
 }
 function buildBreakdownExterno(p, comTotal, fciArs) {
@@ -1250,6 +1263,7 @@ function renderProductores() {
     if (!combined[key].porMes[mes]) combined[key].porMes[mes]={comTotal:0,comProd:0};
     combined[key].porMes[mes].comTotal += p.pylMesa+p.comProductor;
     combined[key].porMes[mes].comProd += p.comProductor;
+    combined[key].porMes[mes].externo = esPrevioAEmpleo(key, p.fecha);
     combined[key].mesaComProd+=p.comProductor; combined[key].mesaPylMesa+=p.pylMesa;
     combined[key].mesaPares.push(p); combined[key].hasMesa=true;
   });
@@ -1260,6 +1274,7 @@ function renderProductores() {
     const mes = MESES[parseInt(r.fecha.split('/')[1])-1];
     if (!combined[key].porMes[mes]) combined[key].porMes[mes]={comTotal:0,comProd:0};
     combined[key].porMes[mes].comTotal+=r.comTotal; combined[key].porMes[mes].comProd+=r.comProd;
+    combined[key].porMes[mes].externo = esPrevioAEmpleo(key, r.fecha);
   });
   Object.keys(FCI_DATA).forEach(fciKey => {
     const yaExiste = Object.keys(combined).some(k=>k.toLowerCase().trim()===fciKey);
@@ -1342,7 +1357,8 @@ function renderProductores() {
     const fciInfo = FCI_DATA[p.nombre.trim().toLowerCase()];
     const tags = (p.hasMesa?'<span class="prod-tag prod-tag-mesa">Mesa</span>':'')+(p.hasHB?'<span class="prod-tag prod-tag-hb">HB</span>':'')+(fciInfo?'<span class="prod-tag prod-tag-fci">FCI</span>':'');
     const mesesInvolucrados = Object.keys(p.porMes).sort((a,b)=>MESES.indexOf(a)-MESES.indexOf(b));
-    const datosProd = getDatosProductor(p.nombre,mesesInvolucrados);
+    const soloExterno = mesesInvolucrados.length>0 && mesesInvolucrados.every(m=>p.porMes[m].externo);
+    const datosProd = soloExterno ? null : getDatosProductor(p.nombre,mesesInvolucrados);
     let liqHtml = '';
     if (datosProd && mesesInvolucrados.length>1) {
       const pctLabel = fmtPct(datosProd.porcentaje);
@@ -1350,12 +1366,12 @@ function renderProductores() {
       mesesInvolucrados.forEach(mesNombre => {
         const mesData = p.porMes[mesNombre];
         const ds = sueldosFijos[p.nombre.toLowerCase()];
-        const sueldoFijoMes = ds?(ds[mesNombre.toLowerCase()]||0):0;
-        const tieneSueldoMes = sueldoFijoMes>0;
-        const variableMes = tieneSueldoMes?Math.max(0,(mesData.comTotal-sueldoFijoMes)*datosProd.porcentaje):0;
+        const sueldoFijoMes = (ds && !mesData.externo)?(ds[mesNombre.toLowerCase()]||0):0;
+        const tieneSueldoMes = sueldoFijoMes>0 || mesData.externo;
+        const variableMes = mesData.externo?mesData.comProd:(tieneSueldoMes?Math.max(0,(mesData.comTotal-sueldoFijoMes)*datosProd.porcentaje):0);
         mesRowsHtml += `<div class="liq-mes-row">
-          <span class="liq-mes-name">${mesNombre}</span>
-          <span class="liq-mes-fijo">${tieneSueldoMes?fmtPesos(sueldoFijoMes):'<span style="color:#4a5568">—</span>'}</span>
+          <span class="liq-mes-name">${mesNombre}${mesData.externo?' (externo)':''}</span>
+          <span class="liq-mes-fijo">${tieneSueldoMes&&!mesData.externo?fmtPesos(sueldoFijoMes):'<span style="color:#4a5568">—</span>'}</span>
           <span class="liq-mes-comtotal">${fmtPesos(mesData.comTotal)}</span>
           <span class="liq-mes-variable">${tieneSueldoMes&&variableMes>0?fmtPesos(variableMes):'—'}</span>
           <span class="liq-mes-total">${tieneSueldoMes?fmtPesos(mesData.comTotal-variableMes):'<span style="color:#4a5568">—</span>'}</span>
