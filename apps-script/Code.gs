@@ -17,17 +17,27 @@ const CACHE_TTL = 21600;        // 6 horas (máximo de CacheService); los trigge
 const CACHE_MAX_VALOR = 90000;  // CacheService admite 100 KB por valor
 const DIAS_RECIENTES = 3;       // se vuelven a leer los últimos 3 días y los futuros
 
+// Pestañas de día: "30-12", "30/12" o con año: "30-12-26", "30/12/26", "30-12-2026"
+const RE_HOJA_DIA = /^\s*(\d{1,2})([-\/])(\d{2})(?:\2(\d{4}|\d{2}))?\s*$/;
+
 function esHojaDia(name) {
-  return /^\d{1,2}-\d{2}$/.test(name) || /^\d{1,2}\/\d{2}$/.test(name);
+  return RE_HOJA_DIA.test(name);
 }
 
 function infoHoja(name) {
-  const m = name.match(/^(\d{1,2})[-\/](\d{2})$/);
+  const m = name.match(RE_HOJA_DIA);
   if (!m) return null;
   const now = new Date();
   const dia = parseInt(m[1]);
-  const mes = parseInt(m[2]);
-  const year = mes > now.getMonth() + 1 ? now.getFullYear() - 1 : now.getFullYear();
+  const mes = parseInt(m[3]);
+  let year;
+  if (m[4]) {
+    year = parseInt(m[4]);
+    if (year < 100) year += 2000;
+  } else {
+    // Sin año en el nombre: un mes posterior al actual es del año pasado
+    year = mes > now.getMonth() + 1 ? now.getFullYear() - 1 : now.getFullYear();
+  }
   return { dia: dia, mes: mes, year: year, fecha: pad2(dia) + '/' + pad2(mes) + '/' + year, fechaDate: new Date(year, mes - 1, dia) };
 }
 
